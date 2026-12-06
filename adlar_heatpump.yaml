@@ -5,7 +5,10 @@
 # heat pump (R290 series) via Modbus TCP-to-RTU gateway.
 #
 # Hardware setup:
-#   - Adlar Castra Aurora III Pro (7 kW, 9 kW, or 12 kW, R290 refrigerant)
+#   - Adlar Castra Aurora III Pro (7 kW, 9 kW, or 12 kW, R290 refrigerant).
+#     The notes below come from a 12 kW three-phase unit (380-415 V; Adlar
+#     spec MCA 10 A, MFA 16 A, compressor RLA 9.2 A). Figures that depend on
+#     the model, such as power per Hz and normal water flow, say so.
 #   - Waveshare RS232/485 to WiFi/ETH (B) gateway, configured as
 #     Modbus TCP <=> Modbus RTU bridge
 #   - RS485 connected in parallel to the existing Jan-module on the
@@ -37,20 +40,40 @@
 #          packages: !include_dir_named packages
 #   5. Restart Home Assistant
 #
-# Important notes:
-#   - The Jan-module is the master that controls register 2107 based on
-#     weather-compensation curves. Without disabling that, your writes to
-#     2107 will be overruled. Contact Adlar support to disable the Jan's
-#     weather control if you want full HA control.
-#   - Register 2114 (room temperature setpoint) may not work if your unit
-#     is configured "with thermostat" mode — test carefully before relying.
-#   - Power calculation (V × A) is apparent power, not true power. Useful
-#     as estimation but install a proper kWh meter for accurate COP.
+# Important notes (details and evidence in the README):
+#   - Writes to 2107 (zone 1 water setpoint) are accepted and read back, but
+#     IGNORED while the unit follows its own weather curve. It is the unit's
+#     curve, not the Jan-module. What decides it is the installer setting
+#     Installer Level > System Parameter > TEMP.TYPE SET > SINGLE ZONE
+#     OPERATION (input register 3): 0 = the unit follows 2107, 1 = its own
+#     curve. binary_sensor.hp_follows_own_weather_curve shows which.
+#   - Register 2114 (room setpoint) does nothing unless SINGLE ZONE OPERATION
+#     is 2 or 3, which regulate on the room sensor in the display. With 0 or
+#     1 the unit heats whenever the zone is on: let an HA thermostat switch
+#     the zone (switch.heat_pump_heating, example in the README).
+#   - HA only takes over 2107 once input_boolean.hp_setpoint_control is on.
+#     Until then the setpoint slider just mirrors the unit, so installing
+#     this package changes nothing on the heat pump.
+#   - Registers 74/75 (AC voltage/current) read 0, so electrical power is an
+#     estimate from compressor frequency (40 W per Hz, fitted on a 12 kW
+#     unit). Install a kWh meter for a COP you can trust; on a three-phase
+#     unit it must be a three-phase meter.
+#   - Water flow on the 12 kW unit runs at ~20 L/min (1.2 m3/h) with the pump
+#     at full speed. An Adlar technician called that normal; the minimum is
+#     ~12 L/min. hp_water_flow_low_warning watches for drops.
+#   - The firmware updates automatically (same technician), so register
+#     meanings and scaling can change without notice. If values suddenly
+#     look wrong (register 67 no longer x10, 74/75 non-zero), suspect a
+#     firmware update before a hardware fault.
+#   - Alerts go to persistent_notification only. Add your own notify action
+#     (e.g. notify.mobile_app_<phone>) to the automations if you want a push.
 #
 # Credits:
 #   - Original Modbus mapping work: Onno Timmermans
 #     https://github.com/OnnoTimmermans/HA-modbus-Adlar-aurora-Pro-III
 #   - Extended with full register set from official Adlar documentation
+#   - Register map corrections from the official Aurora III register map in
+#     the Homey app repo https://github.com/hhi/org.hhi.adlar3-heatpump-modbus
 #
 # License: MIT
 # =============================================================================
@@ -68,6 +91,7 @@ modbus:
       # CONFIGURATION & SYSTEM INFO (static, slow polling)
       # =====================================================================
       - name: "HP Thermostat type"
+        unique_id: hp_thermostat_type
         address: 1
         input_type: input
         slave: 1
@@ -77,6 +101,7 @@ modbus:
         # 3=two zone on/off
 
       - name: "HP Zone config"
+        unique_id: hp_zone_config
         address: 2
         input_type: input
         slave: 1
@@ -84,7 +109,38 @@ modbus:
         scan_interval: 600
         # 0=single zone, 1=two zones
 
+      # How the unit decides to switch on/off when no thermostat is connected
+      # (thermostat type 0) and it runs single zone (zone config 0). From the
+      # official Aurora III register map ("Without third party thermostat for
+      # single zone control"):
+      #   0 = set water temperature is the target, water temp switches on/off
+      #   1 = climate-curve water temperature is the target, water temp
+      #       switches on/off
+      #   2 = set water temperature is the target, ROOM setpoint (2114)
+      #       switches on/off
+      #   3 = climate-curve water temperature is the target, ROOM setpoint
+      #       (2114) switches on/off
+      # 2 and 3 are what the manual means by "the unit never heats when the
+      # room is warm enough". With 0 or 1 it heats whenever the zone is on,
+      # whatever 2114 says: tested 2026-10-20 with the room 0.6 C above 2114
+      # (register 3 = 1), and it started at ~60 Hz within 2 minutes.
+      # 0 and 2 make the unit follow 2107; 1 and 3 make it ignore 2107 for
+      # its own weather curve (see binary_sensor.hp_follows_own_weather_curve).
+      # Readable text in sensor.hp_on_off_control_text. Input register, so it
+      # can only be changed on the display: Installer Level > System Parameter
+      # > TEMP.TYPE SET > SINGLE ZONE OPERATION. Units have been seen at 1.
+      # On the same screen ZONE TYPE = register 2 and DUAL ZONE OPERATION =
+      # register 4; ROOM THERMOSTAT SET 01-03 = registers 1, 5, 6.
+      - name: "HP On/off control without thermostat"
+        unique_id: hp_onoff_control_without_thermostat
+        address: 3
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 600
+
       - name: "HP Refrigerant type"
+        unique_id: hp_refrigerant_type
         address: 7
         input_type: input
         slave: 1
@@ -93,57 +149,77 @@ modbus:
         # 0=R32, 1=R290
 
       - name: "HP Effective mode raw"
+        unique_id: hp_effective_mode_raw
         address: 9
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 60
-        # bit0=cooling, bit1=heating, bit2=DHW
+        scan_interval: 120
+        # Documented as bit0=cooling, bit1=heating, bit2=DHW, but reads a
+        # constant 4355 regardless of mode — see "Effective mode" below.
 
       # =====================================================================
       # ZONE TEMPERATURE LIMITS (static)
       # =====================================================================
+      # Whole degrees, no x0.1, per the Adlar manual for 3x0012-0015 ("123
+      # means 123 degree celcius"). Reads 75 / 18 / 70 / 20 C; 75 C matches
+      # the user manual's max outlet temperature (p32).
       - name: "HP Zone1 heating max"
+        unique_id: hp_zone1_heating_max
+        device_class: temperature
+        state_class: measurement
         address: 12
         input_type: input
         slave: 1
         data_type: int16
-        scale: 0.1
-        precision: 1
+        scale: 1
+        precision: 0
         unit_of_measurement: "°C"
         scan_interval: 600
 
       - name: "HP Zone1 heating min"
+        unique_id: hp_zone1_heating_min
+        device_class: temperature
+        state_class: measurement
         address: 13
         input_type: input
         slave: 1
         data_type: int16
-        scale: 0.1
-        precision: 1
+        scale: 1
+        precision: 0
         unit_of_measurement: "°C"
         scan_interval: 600
 
       - name: "HP Zone1 DHW max"
+        unique_id: hp_zone1_dhw_max
+        device_class: temperature
+        state_class: measurement
         address: 14
         input_type: input
         slave: 1
         data_type: int16
-        scale: 0.1
-        precision: 1
+        scale: 1
+        precision: 0
         unit_of_measurement: "°C"
         scan_interval: 600
 
       - name: "HP Zone1 DHW min"
+        unique_id: hp_zone1_dhw_min
+        device_class: temperature
+        state_class: measurement
         address: 15
         input_type: input
         slave: 1
         data_type: int16
-        scale: 0.1
-        precision: 1
+        scale: 1
+        precision: 0
         unit_of_measurement: "°C"
         scan_interval: 600
 
       - name: "HP Room temp max"
+        unique_id: hp_room_temp_max
+        device_class: temperature
+        state_class: measurement
         address: 30
         input_type: input
         slave: 1
@@ -154,6 +230,9 @@ modbus:
         scan_interval: 600
 
       - name: "HP Room temp min"
+        unique_id: hp_room_temp_min
+        device_class: temperature
+        state_class: measurement
         address: 31
         input_type: input
         slave: 1
@@ -167,17 +246,26 @@ modbus:
       # EMITTER TYPE
       # =====================================================================
       - name: "HP Zone1 terminal heating"
+        unique_id: hp_zone1_terminal_heating
         address: 35
         input_type: input
         slave: 1
         data_type: uint16
         scan_interval: 600
-        # 0=FCU, 1=Radiator, 2=Floor heating
+        # 0=FCU, 1=Radiator, 2=Floor heating (Adlar manual 3x0035). Installer
+        # setting ZONE1 HEAT-TYPE. It also picks the weather curve tables:
+        # radiator uses the high-temperature table (preset curve 8 = 35-40 C
+        # water), floor heating the low-temperature one (curve 8 = 24-27 C).
 
       # =====================================================================
       # STATUS BITS (operational, fast polling)
       # =====================================================================
+      # Adlar manual 3x0038: bit 0 oil return, 1 defrost, 2 anti-freezing,
+      # 4 disinfection, 11 ambient too low (compressor cannot start); all
+      # other bits reserved. Decoded by the binary sensors further down.
+      # Reads 32768 when idle: only bit 15 set, which is reserved.
       - name: "HP System status bits"
+        unique_id: hp_system_status_bits
         address: 38
         input_type: input
         slave: 1
@@ -185,17 +273,21 @@ modbus:
         scan_interval: 30
 
       - name: "HP External heat request raw"
+        unique_id: hp_external_heat_request_raw
         address: 39
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 300
         # bit0=anti-freeze ext, bit1=defrost ext
 
       # =====================================================================
       # TEMPERATURES - WATER & ROOM
       # =====================================================================
       - name: "HP Room temperature (Tidr)"
+        unique_id: hp_room_temperature_tidr
+        device_class: temperature
+        state_class: measurement
         address: 40
         input_type: input
         slave: 1
@@ -203,9 +295,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       - name: "HP Total leaving water (after aux boiler) TC"
+        unique_id: hp_total_leaving_water_after_aux_boiler_tc
+        device_class: temperature
+        state_class: measurement
         address: 41
         input_type: input
         slave: 1
@@ -213,9 +308,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       - name: "HP Inlet water temperature TA"
+        unique_id: hp_inlet_water_temperature_ta
+        device_class: temperature
+        state_class: measurement
         address: 42
         input_type: input
         slave: 1
@@ -226,6 +324,9 @@ modbus:
         scan_interval: 30
 
       - name: "HP Outlet water temperature TB"
+        unique_id: hp_outlet_water_temperature_tb
+        device_class: temperature
+        state_class: measurement
         address: 43
         input_type: input
         slave: 1
@@ -236,6 +337,9 @@ modbus:
         scan_interval: 30
 
       - name: "HP Buffer tank upper TE1"
+        unique_id: hp_buffer_tank_upper_te1
+        device_class: temperature
+        state_class: measurement
         address: 44
         input_type: input
         slave: 1
@@ -243,9 +347,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 120
 
       - name: "HP Buffer tank lower TE2"
+        unique_id: hp_buffer_tank_lower_te2
+        device_class: temperature
+        state_class: measurement
         address: 45
         input_type: input
         slave: 1
@@ -253,9 +360,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 120
 
       - name: "HP DHW tank temperature TW"
+        unique_id: hp_dhw_tank_temperature_tw
+        device_class: temperature
+        state_class: measurement
         address: 46
         input_type: input
         slave: 1
@@ -266,6 +376,9 @@ modbus:
         scan_interval: 60
 
       - name: "HP Zone2 mixing station TZ2"
+        unique_id: hp_zone2_mixing_station_tz2
+        device_class: temperature
+        state_class: measurement
         address: 47
         input_type: input
         slave: 1
@@ -273,9 +386,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 300
 
       - name: "HP Solar water heating Tso"
+        unique_id: hp_solar_water_heating_tso
+        device_class: temperature
+        state_class: measurement
         address: 48
         input_type: input
         slave: 1
@@ -283,12 +399,15 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 300
 
       # =====================================================================
       # TEMPERATURES - REFRIGERANT CIRCUIT
       # =====================================================================
       - name: "HP Outdoor unit coil T3"
+        unique_id: hp_outdoor_unit_coil_t3
+        device_class: temperature
+        state_class: measurement
         address: 49
         input_type: input
         slave: 1
@@ -296,9 +415,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Ambient temperature T4"
+        unique_id: hp_ambient_temperature_t4
+        device_class: temperature
+        state_class: measurement
         address: 50
         input_type: input
         slave: 1
@@ -306,9 +428,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       - name: "HP EXV outlet T5"
+        unique_id: hp_exv_outlet_t5
+        device_class: temperature
+        state_class: measurement
         address: 51
         input_type: input
         slave: 1
@@ -316,9 +441,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Discharge temperature TP"
+        unique_id: hp_discharge_temperature_tp
+        device_class: temperature
+        state_class: measurement
         address: 52
         input_type: input
         slave: 1
@@ -326,9 +454,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Suction temperature TH"
+        unique_id: hp_suction_temperature_th
+        device_class: temperature
+        state_class: measurement
         address: 53
         input_type: input
         slave: 1
@@ -336,9 +467,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Target outlet TOut"
+        unique_id: hp_target_outlet_tout
+        device_class: temperature
+        state_class: measurement
         address: 56
         input_type: input
         slave: 1
@@ -346,12 +480,18 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       # =====================================================================
       # HYDRAULICS
       # =====================================================================
+      # "Reserved" in the Adlar manual (3x0060, x0.1 bar): not filled, reads
+      # 0.0. Polled rarely just to detect a firmware change. The real system
+      # pressure is HP Outlet water pressure (61).
       - name: "HP Inlet water pressure"
+        unique_id: hp_inlet_water_pressure
+        device_class: pressure
+        state_class: measurement
         address: 60
         input_type: input
         slave: 1
@@ -359,9 +499,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "bar"
-        scan_interval: 60
+        scan_interval: 600
 
       - name: "HP Outlet water pressure"
+        unique_id: hp_outlet_water_pressure
+        device_class: pressure
+        state_class: measurement
         address: 61
         input_type: input
         slave: 1
@@ -369,38 +512,78 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "bar"
-        scan_interval: 30
+        scan_interval: 120
 
+      # The PWM signal sent to the pump, in whole percent. The Adlar Modbus
+      # manual says "123 means 12.3%", but the unit's own installer settings
+      # (Installer Level > System Parameter > General) are SB-PWMout 35 % and
+      # RUN-PWMout 70 %, exactly the raw 35 seen around runs and the 70 seen
+      # as the lowest value while running. With WPS enabled the unit raises
+      # it to 99 % = full speed (Grundfos pump, per an Adlar technician), and
+      # drops it back to 70 % when it throttles the compressor to ~27 Hz.
+      # On the 12 kW unit flow stayed 17-22 L/min across 70-99 %, so more
+      # flow has to come from less resistance, not a pump setting.
       - name: "HP Pump PWM output"
+        unique_id: hp_pump_pwm_output
+        state_class: measurement
         address: 62
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "%"
-        scan_interval: 30
+        scan_interval: 120
 
+      # The PWM signal the pump sends back. Kept in whole percent like 62:
+      # the manual's "123 means 12.3%" proved wrong for 62, and the xlsx map's
+      # m3/h unit is a mistake too. Reads 19-20 % while the pump runs at full
+      # speed. Circulator pumps encode power use or status in this signal;
+      # what it means for this Grundfos pump is not confirmed. Diagnostic only.
       - name: "HP Pump PWM feedback"
+        unique_id: hp_pump_pwm_feedback
+        state_class: measurement
         address: 63
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "%"
-        scan_interval: 30
+        scan_interval: 120
 
+      # The register is in 0.1 m3/h steps (Adlar manual, 3x0064: "123 means
+      # 12.3m3/h"; not dL/min as the Aurora II used); shown in L/min because that is
+      # what installers quote (0.1 m3/h = 1.667 L/min). The step size means
+      # readings jump 18.3 -> 20.0 -> 21.7, never 19 or 21. Every template
+      # that uses this sensor works in L/min (heat kW = 0.06978 x L/min x dT).
+      # Done in YAML, not as a registry display unit: that would also change
+      # the value templates read, while the formulas still expected m3/h.
       - name: "HP Water flow"
+        unique_id: hp_water_flow
+        device_class: volume_flow_rate
+        state_class: measurement
         address: 64
         input_type: input
         slave: 1
         data_type: uint16
-        scale: 0.1
+        scale: 1.6666667
         precision: 1
-        unit_of_measurement: "m³/h"
+        unit_of_measurement: "L/min"
         scan_interval: 30
 
       # =====================================================================
-      # CLIMATE CURVE (what the Jan-module / internal curve calculates)
+      # CLIMATE CURVE (what the unit's own weather curve calculates, set on
+      # the display under Weather Temperature Curve Set: A-H = zone 1
+      # heating, A-C = zone 1 cooling; 1-8 = presets, 9 = custom curve)
       # =====================================================================
+      # Keep scale 0.1 although the Adlar manual (3x0067) and the register
+      # map both say "123 means 123 degree celcius": the unit sends 360
+      # (= 36.0 C, matching the actual water and high-temperature curve 8),
+      # and 66 sends 160 (16.0 C). If these suddenly read 3.6 / 1.6, a
+      # firmware update has brought them in line with the manual.
+      # Register 67 keeps showing the curve's value when the unit follows
+      # 2107 instead (SINGLE ZONE OPERATION = 0); it is not the active target.
       - name: "HP Zone1 climate curve heating set"
+        unique_id: hp_zone1_climate_curve_heating_set
+        device_class: temperature
+        state_class: measurement
         address: 67
         input_type: input
         slave: 1
@@ -408,9 +591,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 300
 
       - name: "HP Zone1 climate curve cooling set"
+        unique_id: hp_zone1_climate_curve_cooling_set
+        device_class: temperature
+        state_class: measurement
         address: 66
         input_type: input
         slave: 1
@@ -418,28 +604,35 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 60
+        scan_interval: 300
 
       # =====================================================================
       # COMPONENTS: EEV, FAN, COMPRESSOR
       # =====================================================================
       - name: "HP EEV opening"
+        unique_id: hp_eev_opening
+        state_class: measurement
         address: 70
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "steps"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Fan speed"
+        unique_id: hp_fan_speed
+        state_class: measurement
         address: 72
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "RPM"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Compressor target frequency"
+        unique_id: hp_compressor_target_frequency
+        device_class: frequency
+        state_class: measurement
         address: 78
         input_type: input
         slave: 1
@@ -448,6 +641,9 @@ modbus:
         scan_interval: 30
 
       - name: "HP Compressor actual frequency"
+        unique_id: hp_compressor_actual_frequency
+        device_class: frequency
+        state_class: measurement
         address: 79
         input_type: input
         slave: 1
@@ -455,7 +651,15 @@ modbus:
         unit_of_measurement: "Hz"
         scan_interval: 30
 
+      # Compressor PHASE current (the map: "Compressor Phase Current"), i.e.
+      # the inverter's output to the motor, not the mains input. So it is not
+      # comparable with the spec's RLA, which is input amps at max Hz: on the
+      # three-phase 12 kW unit it read 8.5 A at 65 Hz while the unit drew
+      # ~2.45 kW, only ~3.9 A per mains phase.
       - name: "HP Compressor current"
+        unique_id: hp_compressor_current
+        device_class: current
+        state_class: measurement
         address: 77
         input_type: input
         slave: 1
@@ -463,20 +667,28 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "A"
-        scan_interval: 30
+        scan_interval: 60
 
       # =====================================================================
       # ELECTRICAL (for COP calculation!)
       # =====================================================================
       - name: "HP AC voltage"
+        unique_id: hp_ac_voltage
+        device_class: voltage
+        state_class: measurement
         address: 74
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "V"
-        scan_interval: 30
+        scan_interval: 600
+        # Returns 0 on the firmware seen so far (2025-2026, see the README);
+        # polled rarely just to detect a firmware change.
 
       - name: "HP AC current"
+        unique_id: hp_ac_current
+        device_class: current
+        state_class: measurement
         address: 75
         input_type: input
         slave: 1
@@ -484,58 +696,83 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "A"
-        scan_interval: 30
+        scan_interval: 600
+        # Returns 0 on the firmware seen so far (2025-2026, see the README);
+        # polled rarely just to detect a firmware change.
 
+      # Volts, x1 (Adlar manual 3x0076: "123 means 123V"). A three-phase unit
+      # reads ~600 V idle and ~500 V at 65 Hz: a diode-rectified 400 V bus
+      # (peak ~565-620 V, sags under load). A single-phase 230 V unit would
+      # sit near 325 V idle, so this tells you which variant you have.
       - name: "HP DC bus voltage"
+        unique_id: hp_dc_bus_voltage
+        device_class: voltage
+        state_class: measurement
         address: 76
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "V"
-        scan_interval: 60
+        scan_interval: 300
 
       # =====================================================================
       # VALVE STATUS
       # =====================================================================
       - name: "HP Main water pump status"
+        unique_id: hp_main_water_pump_status
         address: 80
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 60
         # 0=off, 1=on
 
       - name: "HP Four-way valve status"
+        unique_id: hp_four_way_valve_status
         address: 81
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 30
-        # 0=off (heating), 1=on (cooling/defrost)
+        scan_interval: 60
+        # 0=off, 1=energized. The register map says 1=cooling/defrost, but it
+        # reads 1 while heating — see binary_sensor below.
 
       # =====================================================================
       # SYSTEM PRESSURES
       # =====================================================================
+      # kPa, x1 (Adlar manual 3x0086: "123 means 123 kpa"). Almost certainly
+      # gauge, not absolute (2026-10-21, 65 Hz, water 28->36 C): as absolute,
+      # 1137 kPa would put R290 condensing at ~32 C, below the 33.1 C liquid
+      # (T5) and the 35.7 C outlet water, which is impossible. As gauge it is
+      # ~35.7 C (2.6 K subcooling), and the low side's 365 kPa gives ~-0.5 C
+      # evaporating with 3.5 K superheat at Th. Add ~101 kPa for absolute.
       - name: "HP High pressure"
+        unique_id: hp_high_pressure
+        device_class: pressure
+        state_class: measurement
         address: 86
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "kPa"
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Low pressure"
+        unique_id: hp_low_pressure
+        device_class: pressure
+        state_class: measurement
         address: 87
         input_type: input
         slave: 1
         data_type: uint16
         unit_of_measurement: "kPa"
-        scan_interval: 30
+        scan_interval: 120
 
       # =====================================================================
       # ERROR CODES (raw bitfields)
       # =====================================================================
       - name: "HP Error E01-E16"
+        unique_id: hp_error_e01_e16
         address: 90
         input_type: input
         slave: 1
@@ -543,13 +780,51 @@ modbus:
         scan_interval: 60
 
       - name: "HP Error E17-E32"
+        unique_id: hp_error_e17_e32
         address: 91
         input_type: input
         slave: 1
         data_type: uint16
         scan_interval: 60
 
+      # E33-E96 and P33-P96 (92-95, 98-101) per the official register map.
+      # Version 1.0 of this package stopped at E32/P32, so a higher fault
+      # never alerted. Also settles the manual's numbering slip: 101 reads 0
+      # (P81-P96), not a mode word.
+      - name: "HP Error E33-E48"
+        unique_id: hp_error_e33_e48
+        address: 92
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error E49-E64"
+        unique_id: hp_error_e49_e64
+        address: 93
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error E65-E80"
+        unique_id: hp_error_e65_e80
+        address: 94
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error E81-E96"
+        unique_id: hp_error_e81_e96
+        address: 95
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
       - name: "HP Error P01-P16"
+        unique_id: hp_error_p01_p16
         address: 96
         input_type: input
         slave: 1
@@ -557,7 +832,40 @@ modbus:
         scan_interval: 60
 
       - name: "HP Error P17-P32"
+        unique_id: hp_error_p17_p32
         address: 97
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error P33-P48"
+        unique_id: hp_error_p33_p48
+        address: 98
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error P49-P64"
+        unique_id: hp_error_p49_p64
+        address: 99
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error P65-P80"
+        unique_id: hp_error_p65_p80
+        address: 100
+        input_type: input
+        slave: 1
+        data_type: uint16
+        scan_interval: 60
+
+      - name: "HP Error P81-P96"
+        unique_id: hp_error_p81_p96
+        address: 101
         input_type: input
         slave: 1
         data_type: uint16
@@ -566,56 +874,72 @@ modbus:
       # =====================================================================
       # OPERATION MODES
       # =====================================================================
+      # Register 102, not 101: the official map has 101 = protection codes
+      # P81-P96 and the target mode in 102 (zone 1 in bits 3-0, zone 2 in
+      # 7-4, DHW in 11-8). Version 1.0 of this package read 101.
+      # The Adlar manual lists this layout as "3x0101" and has no 102 entry,
+      # but 102 is right: it reads 0x2000 idle and 0x2022 while heating
+      # (B15-12 = 2: Auto chose heating; B3-0 = 2: zone heating), exactly
+      # this layout. Treat the manual's 101 as a numbering slip.
       - name: "HP Target operation mode raw"
-        address: 101
+        unique_id: hp_target_operation_mode_raw
+        address: 102
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 120
 
       - name: "HP Actual operation mode raw"
+        unique_id: hp_actual_operation_mode_raw
         address: 103
         input_type: input
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 120
 
       # =====================================================================
       # WRITABLE REGISTERS (4X) - read here for monitoring
       # =====================================================================
       - name: "HP HVAC mode current"
+        unique_id: hp_hvac_mode_current
         address: 2100
         input_type: holding
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 60
         # 1=Cooling, 2=Heating, 4=Auto
 
       - name: "HP Zone control current"
+        unique_id: hp_zone_control_current
         address: 2101
         input_type: holding
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 60
         # 0=All off, 1=Z1 on/Z2 off, 2=Z1 off/Z2 on, 3=All on
 
       - name: "HP DHW mode current"
+        unique_id: hp_dhw_mode_current
         address: 2102
         input_type: holding
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 60
         # 0=DHW off, 1=DHW on
 
       - name: "HP Function A raw"
+        unique_id: hp_function_a_raw
         address: 2103
         input_type: holding
         slave: 1
         data_type: uint16
-        scan_interval: 30
+        scan_interval: 60
         # bit3=elec heater, bit4-5=silent mode, bit6=disinfection
 
       - name: "HP DHW setpoint current"
+        unique_id: hp_dhw_setpoint_current
+        device_class: temperature
+        state_class: measurement
         address: 2105
         input_type: holding
         slave: 1
@@ -623,9 +947,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       - name: "HP Zone1 heating setpoint current"
+        unique_id: hp_zone1_heating_setpoint_current
+        device_class: temperature
+        state_class: measurement
         address: 2107
         input_type: holding
         slave: 1
@@ -633,9 +960,12 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
 
       - name: "HP Room temperature setpoint current"
+        unique_id: hp_room_temperature_setpoint_current
+        device_class: temperature
+        state_class: measurement
         address: 2114
         input_type: holding
         slave: 1
@@ -643,13 +973,84 @@ modbus:
         scale: 0.1
         precision: 1
         unit_of_measurement: "°C"
-        scan_interval: 30
+        scan_interval: 60
+
+      # =====================================================================
+      # THE OTHER 21xx HOLDING REGISTERS (read only)
+      # =====================================================================
+      # Named by the official Aurora III register map (Homey app repo
+      # hhi/org.hhi.adlar3-heatpump-modbus):
+      #   2104 = additional function B, reserved (0 off / 1 on). NEVER write.
+      #   2106 = zone 1 cooling water setpoint, x10 C. Read 8.0 C on a unit
+      #          that came that way: fine while the cooling curve (register
+      #          66) is in charge, but if the unit ever cools to its fixed
+      #          setpoint, 8 C water into underfloor heating condenses on the
+      #          floor. Check it before cooling.
+      # Not yet confirmed on the hardware by changing the cooling setpoint on
+      # the display and watching 2106 move, so this package does not write it.
+      - name: "HP Function B raw"
+        unique_id: hp_function_b_raw
+        address: 2104
+        input_type: holding
+        slave: 1
+        data_type: uint16
+        scan_interval: 600
+
+      - name: "HP Zone1 cooling setpoint current"
+        unique_id: hp_zone1_cooling_setpoint_current
+        device_class: temperature
+        state_class: measurement
+        address: 2106
+        input_type: holding
+        slave: 1
+        data_type: int16
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        scan_interval: 300
+
+      # Zone 1 Auto-mode water setpoints (official map). In Auto the unit may
+      # aim for these instead of 2106/2107. READ ONLY: the map lists 2109's
+      # scale as x1, likely a typo for x10, so a write could land 10x off.
+      # They read 5.0 C and 27.0 C, so x10 (scale 0.1) is right. 5 C cooling
+      # water in Auto with a fixed setpoint would be far too cold for
+      # underfloor heating.
+      - name: "HP Zone1 auto cooling setpoint current"
+        unique_id: hp_zone1_auto_cooling_setpoint_current
+        device_class: temperature
+        state_class: measurement
+        address: 2108
+        input_type: holding
+        slave: 1
+        data_type: int16
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        scan_interval: 300
+
+      - name: "HP Zone1 auto heating setpoint current"
+        unique_id: hp_zone1_auto_heating_setpoint_current
+        device_class: temperature
+        state_class: measurement
+        address: 2109
+        input_type: holding
+        slave: 1
+        data_type: int16
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        scan_interval: 300
 
     # =========================================================================
     # CLIMATE entity
     # =========================================================================
+    # Current temperature = outlet water (43), target = the zone 1 WATER
+    # setpoint (2107), not a room temperature. Writing a target here bypasses
+    # input_boolean.hp_setpoint_control, and the unit ignores it anyway while
+    # it follows its own weather curve (see the header).
     climates:
       - name: "Heat pump"
+        unique_id: heat_pump
         slave: 1
         address: 43
         input_type: input
@@ -677,81 +1078,183 @@ template:
   - binary_sensor:
       # ---------- Status bits from register 38 ----------
       - name: "HP Oil return active"
+        unique_id: hp_oil_return_active
         state: >
           {{ bitwise_and(states('sensor.hp_system_status_bits')|int(0), 1) > 0 }}
 
       - name: "HP Defrost active"
+        unique_id: hp_defrost_active
+        availability: "{{ has_value('sensor.hp_system_status_bits') }}"
         state: >
           {{ bitwise_and(states('sensor.hp_system_status_bits')|int(0), 2) > 0 }}
 
       - name: "HP Anti-freezing active"
+        unique_id: hp_anti_freezing_active
         state: >
           {{ bitwise_and(states('sensor.hp_system_status_bits')|int(0), 4) > 0 }}
 
       - name: "HP Disinfection active"
+        unique_id: hp_disinfection_active
         state: >
           {{ bitwise_and(states('sensor.hp_system_status_bits')|int(0), 16) > 0 }}
 
       - name: "HP Ambient temp too low (compressor blocked)"
+        unique_id: hp_ambient_temp_too_low_compressor_blocked
         state: >
           {{ bitwise_and(states('sensor.hp_system_status_bits')|int(0), 2048) > 0 }}
 
+      # Unavailable — not "off" — when the frequency register is missing. A
+      # Modbus reconnect used to read as off -> on, which counted a fake start
+      # (two on 2026-09-26) and broke the runtime history_stats. Same reason
+      # for the availability on HP Defrost active above.
       - name: "HP Compressor running"
+        unique_id: hp_compressor_running
+        availability: "{{ has_value('sensor.hp_compressor_actual_frequency') }}"
         state: >
           {{ states('sensor.hp_compressor_actual_frequency')|float(0) > 0 }}
 
-      # ---------- Effective mode bits from register 9 ----------
+      # ---------- Effective mode (from register 2100) ----------
+      # NOT from register 9: on the unit tested it reads a constant 4355 (cooling
+      # AND heating bits both set) and did not change when the mode went from
+      # Auto to Heating on 2026-09-26, so it is not the live mode. The Adlar
+      # manual confirms the layout (bit 0 cooling, 1 heating, 2 DHW "effective",
+      # bits 3-15 reserved; 4355 also sets reserved bits 8 and 12). Most
+      # likely it lists the modes enabled in the configuration.
+      # Register 2100 does track the mode. Auto (4) counts as heating: the
+      # cooling setpoint write is not wired up, so heating is the safe reading,
+      # and summer cooling is expected to be selected explicitly.
       - name: "HP Cooling mode effective"
+        unique_id: hp_cooling_mode_effective
         state: >
-          {{ bitwise_and(states('sensor.hp_effective_mode_raw')|int(0), 1) > 0 }}
+          {{ states('sensor.hp_hvac_mode_current')|int(0) == 1 }}
 
       - name: "HP Heating mode effective"
+        unique_id: hp_heating_mode_effective
         state: >
-          {{ bitwise_and(states('sensor.hp_effective_mode_raw')|int(0), 2) > 0 }}
+          {{ states('sensor.hp_hvac_mode_current')|int(0) in [2, 4] }}
 
+      # Still register 9 bit 2 (DHW per the Adlar manual), so read it as "DHW
+      # enabled" rather than "making hot water now". Only tested on a unit
+      # without a DHW tank, where it is always off.
       - name: "HP DHW mode effective"
+        unique_id: hp_dhw_mode_effective
         state: >
           {{ bitwise_and(states('sensor.hp_effective_mode_raw')|int(0), 4) > 0 }}
 
       # ---------- Function A bits from register 2103 ----------
       - name: "HP Forced electrical heater"
+        unique_id: hp_forced_electrical_heater
         state: >
           {{ bitwise_and(states('sensor.hp_function_a_raw')|int(0), 8) > 0 }}
 
       - name: "HP Disinfection mode enabled"
+        unique_id: hp_disinfection_mode_enabled
         state: >
           {{ bitwise_and(states('sensor.hp_function_a_raw')|int(0), 64) > 0 }}
 
       # ---------- Valve states ----------
       - name: "HP Main water pump on"
+        unique_id: hp_main_water_pump_on
         state: "{{ states('sensor.hp_main_water_pump_status')|int(0) == 1 }}"
 
-      - name: "HP Cooling cycle (4-way valve)"
+      # Energized = HEATING (seen switching 0 -> 1 six seconds after a heating
+      # start, no defrost, and on every heating run since). The Adlar manual
+      # (3x0081) only says 0 = off, 1 = on; the register map's "1 = cooling
+      # or defrost" does not hold. Version 1.0 called this "HP Cooling cycle
+      # (4-way valve)"; the new name changes its entity_id.
+      - name: "HP 4-way valve energized"
+        unique_id: hp_4_way_valve_energized
         state: "{{ states('sensor.hp_four_way_valve_status')|int(0) == 1 }}"
 
       # ---------- Error indicators ----------
       - name: "HP E-error active"
+        unique_id: hp_e_error_active
         state: >
-          {{ states('sensor.hp_error_e01_e16')|int(0) > 0 or
-             states('sensor.hp_error_e17_e32')|int(0) > 0 }}
+          {{ ['e01_e16', 'e17_e32', 'e33_e48', 'e49_e64', 'e65_e80', 'e81_e96']
+             | map('regex_replace', '^', 'sensor.hp_error_') | map('states')
+             | map('int', 0) | select('gt', 0) | list | count > 0 }}
 
       - name: "HP P-error active"
+        unique_id: hp_p_error_active
         state: >
-          {{ states('sensor.hp_error_p01_p16')|int(0) > 0 or
-             states('sensor.hp_error_p17_p32')|int(0) > 0 }}
+          {{ ['p01_p16', 'p17_p32', 'p33_p48', 'p49_p64', 'p65_p80', 'p81_p96']
+             | map('regex_replace', '^', 'sensor.hp_error_') | map('states')
+             | map('int', 0) | select('gt', 0) | list | count > 0 }}
+
+      # ---------- Cooling the unit decided on itself (registers 102/103) ----------
+      # In Auto the unit cools by itself above AUTO COOL MIN T4 (25 C outside
+      # by default), and the cooling setpoints can be as low as 5-8 C. Into
+      # underfloor heating, cooling nobody asked for can condense on the
+      # floor. These read what the unit reports, not the mode setting;
+      # hp_unexpected_cooling_warning alerts on them.
+      - name: "HP Actually cooling"
+        unique_id: hp_actually_cooling
+        availability: "{{ has_value('sensor.hp_actual_operation_mode_raw') }}"
+        state: "{{ states('sensor.hp_actual_operation_mode_raw')|int(0) % 16 == 1 }}"
+
+      - name: "HP Auto chose cooling"
+        unique_id: hp_auto_chose_cooling
+        availability: "{{ has_value('sensor.hp_target_operation_mode_raw') }}"
+        state: >
+          {{ is_state('sensor.hp_hvac_mode_current', '4')
+             and (states('sensor.hp_target_operation_mode_raw')|int(0) // 4096) % 16 == 1 }}
+
+      # ---------- Who sets the water temperature (register 3) ----------
+      # On = the unit follows its own weather curve and ignores 2107: SINGLE
+      # ZONE OPERATION 1 or 3. That failure looks like success from the HA
+      # side, because 2107 even reads back what was written (25 C read back
+      # while the unit made 35 C water). Off = it follows 2107.
+      - name: "HP Follows own weather curve"
+        unique_id: hp_follows_own_weather_curve
+        icon: mdi:chart-bell-curve-cumulative
+        availability: "{{ has_value('sensor.hp_on_off_control_without_thermostat') }}"
+        state: >
+          {{ states('sensor.hp_on_off_control_without_thermostat') | int(0) in [1, 3] }}
+
+      # HA is meant to set the water temperature (hp_setpoint_control on) but
+      # cannot: the unit follows its own curve, or the 2107 readback still
+      # disagrees after the write automation's retries. The 10 minutes ride
+      # out the seconds between a write and its readback, and a Modbus hiccup
+      # on the register 3 read. hp_setpoint_control_blocked_warning alerts.
+      - name: "HP Setpoint control blocked"
+        unique_id: hp_setpoint_control_blocked
+        device_class: problem
+        delay_on:
+          minutes: 10
+        availability: "{{ has_value('sensor.hp_on_off_control_without_thermostat') }}"
+        state: >
+          {% set own_curve = states('sensor.hp_on_off_control_without_thermostat') | int(0) in [1, 3] %}
+          {% set not_landing = has_value('sensor.hp_zone1_heating_setpoint_current')
+               and (states('sensor.hp_zone1_heating_setpoint_current') | float
+                    - states('input_number.hp_setpoint_target') | float(0)) | abs >= 0.5 %}
+          {{ is_state('input_boolean.hp_setpoint_control', 'on')
+             and is_state('binary_sensor.hp_heating_mode_effective', 'on')
+             and (own_curve or not_landing) }}
 
   # =========================================================================
   # Calculated sensors
   # =========================================================================
   - sensor:
+      # Needs BOTH temperatures. With `float(0)` alone, a Modbus reconnect that
+      # briefly loses one register turned the delta into the whole outlet
+      # temperature (~34 C), and HP Heating power into ~50 kW spikes that
+      # landed in the long-term statistics (seen 2026-09-26 15:45).
       - name: "HP DeltaT"
+        unique_id: hp_deltat
+        device_class: temperature
+        state_class: measurement
         unit_of_measurement: "°C"
+        availability: >
+          {{ has_value('sensor.hp_outlet_water_temperature_tb')
+             and has_value('sensor.hp_inlet_water_temperature_ta') }}
         state: >
           {{ (states('sensor.hp_outlet_water_temperature_tb')|float(0)
               - states('sensor.hp_inlet_water_temperature_ta')|float(0)) | round(1) }}
 
       # ---------- Heating power (deltaT-based, no valve dependency) ----------
       - name: "HP Heating power"
+        unique_id: hp_heating_power
+        state_class: measurement
         unit_of_measurement: "kW"
         device_class: power
         state: >
@@ -759,13 +1262,16 @@ template:
           {% set flow = states('sensor.hp_water_flow')|float(0) %}
           {% set dt = states('sensor.hp_deltat')|float(0) %}
           {% set defrost = is_state('binary_sensor.hp_defrost_active', 'on') %}
-          {% if freq > 0 and flow > 0.3 and dt > 0.5 and not defrost %}
-            {{ (1.163 * flow * dt) | round(2) }}
+          {# flow in L/min: 0.06978 = 4.186 kJ/kg.K / 60 s; 5 L/min = 0.3 m3/h #}
+          {% if freq > 0 and flow > 5 and dt > 0.5 and not defrost %}
+            {{ (0.06978 * flow * dt) | round(2) }}
           {% else %}
             0
           {% endif %}
 
       - name: "HP Cooling power"
+        unique_id: hp_cooling_power
+        state_class: measurement
         unit_of_measurement: "kW"
         device_class: power
         state: >
@@ -773,14 +1279,16 @@ template:
           {% set flow = states('sensor.hp_water_flow')|float(0) %}
           {% set dt = states('sensor.hp_deltat')|float(0) %}
           {% set defrost = is_state('binary_sensor.hp_defrost_active', 'on') %}
-          {% if freq > 0 and flow > 0.3 and dt < -0.5 and not defrost %}
-            {{ (-1.163 * flow * dt) | round(2) }}
+          {% if freq > 0 and flow > 5 and dt < -0.5 and not defrost %}
+            {{ (-0.06978 * flow * dt) | round(2) }}
           {% else %}
             0
           {% endif %}
 
       # ---------- Total thermal power (absolute value, for backward compat) ----------
       - name: "HP Thermal power"
+        unique_id: hp_thermal_power
+        state_class: measurement
         unit_of_measurement: "kW"
         device_class: power
         state: >
@@ -789,46 +1297,112 @@ template:
           {{ (heating + cooling) | round(2) }}
 
       # ---------- Estimated electrical power (frequency-based) ----------
-      # NOTE: This is a rough estimate based on compressor frequency only.
-      # AC voltage/current registers (74/75) return 0 on this firmware.
-      # DC bus × compressor current gives apparent inverter power, not AC input.
-      # For accurate measurement, install a Shelly EM or kWh meter on the HP
-      # circuit and replace these sensors with that source.
+      # An estimate from compressor frequency: registers 74/75 (AC V/I) read
+      # 0, and DC bus × compressor current is inverter output, not AC input.
+      # Fitted on a three-phase 12 kW unit (Oct 2026) from the step in whole-
+      # house power at 20 clean compressor starts and stops over 10 days:
+      # ~40 W per Hz, no offset (R² 0.95, ±115 W; 1.16 kW at 30 Hz, 2.55 kW at
+      # 65 Hz). The unit's own display (Menu > Information > Energy
+      # Information) agreed: 2.5 kW at 64 Hz. Version 1.x used 50·Hz+80, which
+      # read ~30 % high. 7 and 9 kW units likely differ: check against a meter.
+      #
+      # It reads LOW at high speed in the cold. Checked against the house
+      # meter at night (Nov 2026): right at 41 Hz/+8 C, +11 % at 71 Hz/+1 C,
+      # +15-16 % at 85-90 Hz/-1 C. Adding ~11 W per Hz above 40 Hz reproduces
+      # those nights; left out until a real meter confirms it, so cold-day
+      # COPs here read 10-15 % optimistic. Untested in cooling.
+      #
+      # Cross-check with the ErP fiches in the installer manual (12 kW, 55 C
+      # application). Average climate: input 4.88 kW at A-10/W55, 4.64 kW at
+      # A-7/W52, 1.71 kW at A2/W42, 0.81 kW at A7/W36 (4.3 kW, COP 5.30),
+      # 0.40 kW at A12/W30. Warmer climate: 5.09 kW at A2/W55. The ~5 kW
+      # maximum means the top end rises faster than 40 W/Hz. Idle draw from
+      # the fiches: 6 W off/standby, 27 W "thermostat off" (zone on,
+      # compressor off, pump running). Replace this sensor with a meter on
+      # the heat pump circuit (three-phase if the unit is) when you have one.
       - name: "HP Electrical power"
+        unique_id: hp_electrical_power
+        state_class: measurement
         unit_of_measurement: "W"
         device_class: power
         state: >
           {% set freq = states('sensor.hp_compressor_actual_frequency')|float(0) %}
           {% if freq > 0 %}
-            {{ ((freq * 50) + 80) | round(0) }}
+            {{ (freq * 40) | round(0) }}
+          {% elif states('sensor.hp_zone_control_current')|int(0) > 0 %}
+            27
           {% else %}
-            8
+            6
           {% endif %}
 
+      # Same estimate in kW, derived from the W sensor so the two can't drift.
       - name: "HP Electrical power kW"
+        unique_id: hp_electrical_power_kw
+        state_class: measurement
         unit_of_measurement: "kW"
         device_class: power
+        availability: "{{ has_value('sensor.hp_electrical_power') }}"
         state: >
-          {% set freq = states('sensor.hp_compressor_actual_frequency')|float(0) %}
-          {% if freq > 0 %}
-            {{ (((freq * 50) + 80) / 1000) | round(2) }}
-          {% else %}
-            0.008
-          {% endif %}
+          {{ (states('sensor.hp_electrical_power')|float(0) / 1000) | round(3) }}
 
       # ---------- Live COP ----------
+      # NOTE: indicative only. The electricity is the fitted 40 W/Hz curve
+      # above, and the heat is flow x dT from the unit's coarse flow register
+      # (0.1 m3/h steps). The unit's own Energy Information page showed ~20 %
+      # more heat than flow x dT at the same moment. A heat meter and a kWh
+      # meter give a COP you can trust.
       - name: "HP COP"
+        unique_id: hp_cop
+        state_class: measurement
+        # Emitting the literal string "unavailable" from `state` works but keeps
+        # the sensor non-numeric, which blocks long-term statistics. An explicit
+        # `availability` template is the supported way to say "no valid value".
+        availability: >
+          {{ states('sensor.hp_thermal_power') | float(0) > 0
+             and states('sensor.hp_electrical_power_kw') | float(0) > 0.05 }}
         state: >
           {% set q_kw = states('sensor.hp_thermal_power')|float(0) %}
           {% set p_kw = states('sensor.hp_electrical_power_kw')|float(0) %}
-          {% if p_kw > 0.05 and q_kw > 0 %}
-            {{ (q_kw / p_kw) | round(2) }}
-          {% else %}
-            unavailable
-          {% endif %}
+          {{ (q_kw / p_kw) | round(2) }}
+
+      # ---------- Daily COP (heat kWh / electricity kWh, since midnight) ----------
+      # The number to track across a season, against the day's mean outdoor
+      # temperature: instantaneous COP swings with every defrost and ramp, the
+      # daily ratio does not. Needs half a kWh of electricity first so a short
+      # morning run does not produce a wild ratio. Same caveats as HP COP.
+      # Have a real kWh meter? Point utility_meter.hp_electricity_daily at it.
+      - name: "HP COP today"
+        unique_id: hp_cop_today
+        state_class: measurement
+        icon: mdi:gauge
+        availability: >
+          {{ states('sensor.hp_electricity_daily') | float(0) > 0.5
+             and has_value('sensor.hp_heat_delivered_daily') }}
+        state: >
+          {{ (states('sensor.hp_heat_delivered_daily') | float
+              / states('sensor.hp_electricity_daily') | float) | round(2) }}
+
+      # ---------- Compressor hours, as a counter for long-term statistics ----------
+      # Mirrors sensor.hp_runtime_today with state_class total_increasing. HA
+      # treats the midnight drop to 0 as a meter reset, so the statistics'
+      # daily CHANGE is exactly that day's runtime — the same mechanism that
+      # makes the daily heat and electricity figures correct.
+      # Reading the daily MAX of hp_runtime_today does not work: the hour
+      # after midnight still holds the previous day's total, so a shorter day
+      # reported the day before's hours (seen 2026-10-08 and 2026-10-11).
+      - name: "HP Runtime hours counter"
+        unique_id: hp_runtime_hours_counter
+        device_class: duration
+        state_class: total_increasing
+        unit_of_measurement: "h"
+        availability: "{{ has_value('sensor.hp_runtime_today') }}"
+        state: "{{ states('sensor.hp_runtime_today') | float | round(3) }}"
 
       # ---------- Pressure delta (compression ratio indicator) ----------
       - name: "HP Pressure delta"
+        unique_id: hp_pressure_delta
+        device_class: pressure
+        state_class: measurement
         unit_of_measurement: "kPa"
         state: >
           {{ (states('sensor.hp_high_pressure')|float(0)
@@ -836,6 +1410,9 @@ template:
 
       # ---------- Outlet vs ambient delta ----------
       - name: "HP Outlet-ambient delta"
+        unique_id: hp_outlet_ambient_delta
+        device_class: temperature
+        state_class: measurement
         unit_of_measurement: "°C"
         state: >
           {{ (states('sensor.hp_outlet_water_temperature_tb')|float(0)
@@ -843,6 +1420,7 @@ template:
 
       # ---------- HVAC mode text ----------
       - name: "HP HVAC mode text"
+        unique_id: hp_hvac_mode_text
         state: >
           {% set m = states('sensor.hp_hvac_mode_current')|int(0) %}
           {% if m == 1 %}Cooling
@@ -852,6 +1430,7 @@ template:
 
       # ---------- Zone control text ----------
       - name: "HP Zone control text"
+        unique_id: hp_zone_control_text
         state: >
           {% set z = states('sensor.hp_zone_control_current')|int(0) %}
           {% if z == 0 %}All off
@@ -859,6 +1438,70 @@ template:
           {% elif z == 2 %}Zone 2 on
           {% elif z == 3 %}All on
           {% else %}Unknown{% endif %}
+
+      # ---------- On/off control text (register 3) ----------
+      - name: "HP On/off control text"
+        unique_id: hp_on_off_control_text
+        state: >
+          {% set c = states('sensor.hp_on_off_control_without_thermostat') %}
+          {% if c in ['unknown', 'unavailable'] %}Unknown
+          {% elif c|int == 0 %}Water setpoint, on/off by water temp
+          {% elif c|int == 1 %}Heating curve, on/off by water temp
+          {% elif c|int == 2 %}Water setpoint, on/off by room setpoint
+          {% elif c|int == 3 %}Heating curve, on/off by room setpoint
+          {% else %}Unknown ({{ c }}){% endif %}
+
+      # ---------- What the unit itself reports (registers 102/103) ----------
+      # Adlar manual layout: bits 3-0 = zone 1 (single zone) mode, 11-8 = DHW,
+      # and in 102 only bits 15-12 = what Auto has chosen. 0 standby,
+      # 1 cooling, 2 heating, 8 DHW. Unlike HP Heating/Cooling mode effective
+      # (derived from the HVAC mode setting, Auto counted as heating), these
+      # show what the unit actually decided.
+      - name: "HP Actual operation"
+        unique_id: hp_actual_operation
+        availability: "{{ has_value('sensor.hp_actual_operation_mode_raw') }}"
+        state: >
+          {% set v = states('sensor.hp_actual_operation_mode_raw')|int(0) %}
+          {% set z = v % 16 %}
+          {% set dhw = (v // 256) % 16 %}
+          {% if dhw == 8 %}Hot water
+          {% elif z == 1 %}Cooling
+          {% elif z == 2 %}Heating
+          {% elif z == 0 %}Standby
+          {% else %}Unknown ({{ v }}){% endif %}
+
+      - name: "HP Auto mode choice"
+        unique_id: hp_auto_mode_choice
+        availability: "{{ has_value('sensor.hp_target_operation_mode_raw') }}"
+        state: >
+          {% set a = (states('sensor.hp_target_operation_mode_raw')|int(0) // 4096) % 16 %}
+          {% if not is_state('sensor.hp_hvac_mode_current', '4') %}Not in Auto
+          {% elif a == 1 %}Cooling
+          {% elif a == 2 %}Heating
+          {% else %}Unknown ({{ a }}){% endif %}
+
+      # Every active E/P code, decoded from the twelve bitfield registers
+      # (bit 0 of register 90 = E01, bit 0 of 91 = E17, ... bit 15 of 101 =
+      # P96), e.g. "E03, P17". "No faults" when all are clear (not "None":
+      # HA parses that as a null result and the state becomes unknown).
+      - name: "HP Fault codes"
+        unique_id: hp_fault_codes
+        icon: mdi:alert-circle-outline
+        state: >
+          {% set ns = namespace(codes=[]) %}
+          {% for prefix, regs in [
+               ('E', ['e01_e16', 'e17_e32', 'e33_e48', 'e49_e64', 'e65_e80', 'e81_e96']),
+               ('P', ['p01_p16', 'p17_p32', 'p33_p48', 'p49_p64', 'p65_p80', 'p81_p96'])] %}
+            {% for i in range(6) %}
+              {% set w = states('sensor.hp_error_' ~ regs[i])|int(0) %}
+              {% for b in range(16) %}
+                {% if (w // (2 ** b)) % 2 == 1 %}
+                  {% set ns.codes = ns.codes + [prefix ~ '%02d'|format(16 * i + b + 1)] %}
+                {% endif %}
+              {% endfor %}
+            {% endfor %}
+          {% endfor %}
+          {{ ns.codes | join(', ') if ns.codes else 'No faults' }}
 
       # ---------- Counter wrappers (give utility_meter a unit) ----------
       - name: "HP Starts counter"
@@ -876,6 +1519,8 @@ template:
       # ---------- Signed thermal power for bidirectional gauge ----------
       # Positive = heating mode, negative = cooling mode
       - name: "HP Thermal power signed"
+        unique_id: hp_thermal_power_signed
+        state_class: measurement
         unit_of_measurement: "kW"
         device_class: power
         state: >
@@ -885,13 +1530,14 @@ template:
 
       # ---------- Human-readable status text ----------
       - name: "HP Status text"
+        unique_id: hp_status_text
         icon: mdi:heat-pump
         state: >
           {% set freq = states('sensor.hp_compressor_actual_frequency')|float(0) %}
           {% set flow = states('sensor.hp_water_flow')|float(0) %}
           {% set dt = states('sensor.hp_deltat')|float(0) %}
           {% set defrost = is_state('binary_sensor.hp_defrost_active', 'on') %}
-          {% set valve = is_state('binary_sensor.hp_cooling_cycle_4_way_valve', 'on') %}
+          {% set heating_mode = is_state('binary_sensor.hp_heating_mode_effective', 'on') %}
           {% set pump = is_state('binary_sensor.hp_main_water_pump_on', 'on') %}
           {% set anti_freeze = is_state('binary_sensor.hp_anti_freezing_active', 'on') %}
           {% set oil = is_state('binary_sensor.hp_oil_return_active', 'on') %}
@@ -907,13 +1553,13 @@ template:
             Anti-freeze protection active
           {% elif dhw %}
             Heating domestic hot water
-          {% elif freq > 0 and dt > 0.5 and flow > 0.3 %}
-            Heating ({{ (1.163 * flow * dt) | round(1) }} kW thermal, {{ freq|int }} Hz)
-          {% elif freq > 0 and dt < -0.5 and flow > 0.3 %}
-            Cooling ({{ (-1.163 * flow * dt) | round(1) }} kW thermal, {{ freq|int }} Hz)
-          {% elif freq > 0 and not valve and heating_power < 0.3 %}
+          {% elif freq > 0 and dt > 0.5 and flow > 5 %}
+            Heating ({{ (0.06978 * flow * dt) | round(1) }} kW thermal, {{ freq|int }} Hz)
+          {% elif freq > 0 and dt < -0.5 and flow > 5 %}
+            Cooling ({{ (-0.06978 * flow * dt) | round(1) }} kW thermal, {{ freq|int }} Hz)
+          {% elif freq > 0 and heating_mode and heating_power < 0.3 %}
             Starting up heating ({{ freq|int }} Hz)
-          {% elif freq == 0 and pump and flow > 0.3 %}
+          {% elif freq == 0 and pump and flow > 5 %}
             Idle with pump circulation (post-cycle)
           {% elif freq == 0 and not pump %}
             Idle (compressor and pump off)
@@ -943,7 +1589,7 @@ template:
         options: "{{ ['Off', 'Level 1', 'Level 2'] }}"
 
         select_option:
-          - service: modbus.write_register
+          - action: modbus.write_register
             data:
               hub: adlar_hp
               slave: 1
@@ -968,7 +1614,7 @@ template:
         options: "{{ ['Heating', 'Cooling', 'Auto'] }}"
 
         select_option:
-          - service: modbus.write_register
+          - action: modbus.write_register
             data:
               hub: adlar_hp
               slave: 1
@@ -988,7 +1634,7 @@ template:
         options: "{{ ['All off', 'Zone 1 on', 'Zone 2 on', 'All on'] }}"
 
         select_option:
-          - service: modbus.write_register
+          - action: modbus.write_register
             data:
               hub: adlar_hp
               slave: 1
@@ -999,6 +1645,49 @@ template:
                 {% elif option == 'Zone 2 on' %}2
                 {% elif option == 'All on' %}3
                 {% else %}1{% endif %}
+
+  # =========================================================================
+  # SWITCH for an HA thermostat (zone 1 on/off through register 2101)
+  # =========================================================================
+  # The unit does not regulate on room temperature unless SINGLE ZONE
+  # OPERATION is 2 or 3 (see register 3), so it heats whenever the zone is
+  # on. This switch lets a generic_thermostat on a room sensor of your choice
+  # decide when to heat; example in the README.
+  # Counts 1 (Zone 1 on) as well as 3 (All on) as on: after an installer
+  # change the unit was seen setting 2101 from 3 to 1 by itself, and a switch
+  # that only knew 3 then showed off while the zone was on, so the thermostat
+  # could no longer switch it off. turn_on writes All on, which on a two-zone
+  # system also starts zone 2.
+  - switch:
+      - name: "Heat pump heating"
+        unique_id: hp_heating_switch
+        icon: mdi:radiator
+        availability: "{{ has_value('sensor.hp_zone_control_current') }}"
+        state: "{{ states('sensor.hp_zone_control_current') | int(0) in [1, 3] }}"
+        turn_on:
+          - action: select.select_option
+            target:
+              entity_id: select.heat_pump_zone_control
+            data:
+              option: All on
+          # The register is only polled every 60 s. Re-read it now so the
+          # thermostat (and this switch) see the new state straight away.
+          - delay:
+              seconds: 2
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.hp_zone_control_current
+        turn_off:
+          - action: select.select_option
+            target:
+              entity_id: select.heat_pump_zone_control
+            data:
+              option: All off
+          - delay:
+              seconds: 2
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.hp_zone_control_current
 
 # =============================================================================
 # COUNTERS & UTILITY METERS
@@ -1016,16 +1705,35 @@ counter:
 
 utility_meter:
   hp_starts_per_hour:
+    unique_id: hp_starts_per_hour
     source: sensor.hp_starts_counter
     cycle: hourly
 
   hp_defrost_per_day:
+    unique_id: hp_defrost_per_day
     source: sensor.hp_defrost_cycles_counter
+    cycle: daily
+
+  # Daily heat out and electricity in: the pair behind sensor.hp_cop_today.
+  # Electricity is the frequency-based estimate (sensor.hp_electrical_energy_total)
+  # until you replace the source with a kWh meter on the heat pump circuit.
+  hp_heat_delivered_daily:
+    unique_id: hp_heat_delivered_daily
+    source: sensor.hp_heat_delivered_total
+    cycle: daily
+
+  hp_electricity_daily:
+    unique_id: hp_electricity_daily
+    source: sensor.hp_electrical_energy_total
     cycle: daily
 
 # =============================================================================
 # INPUT HELPERS - for writable controls
 # =============================================================================
+# No `initial:` on any of these, so they keep their value across restarts.
+# A new input_number comes up at its MINIMUM the very first time: that is why
+# the zone 1 setpoint only takes effect once hp_setpoint_control is on (until
+# then the slider just mirrors the unit's 2107).
 input_number:
   hp_setpoint_target:
     name: "HP Setpoint target (zone 1)"
@@ -1052,6 +1760,14 @@ input_number:
     icon: mdi:home-thermometer
 
 input_boolean:
+  # Off (the default): moving the setpoint slider writes 2107 once, nothing
+  # more, and the slider follows the unit's 2107. On: HA owns 2107 and keeps
+  # re-writing it until the readback matches the slider. Only useful once the
+  # unit follows 2107 (SINGLE ZONE OPERATION = 0, see the README).
+  hp_setpoint_control:
+    name: "HP Setpoint controlled by HA"
+    icon: mdi:thermometer-auto
+
   hp_dhw_enabled:
     name: "HP DHW (hot water) enabled"
     icon: mdi:water-boiler
@@ -1064,51 +1780,134 @@ input_boolean:
 # AUTOMATIONS - Modbus write actions
 # =============================================================================
 automation:
-  - alias: "HP Write zone 1 setpoint"
-    trigger:
-      - platform: state
+  # Writes the slider to 2107 when you move it. With hp_setpoint_control on
+  # it also re-writes whenever the unit's readback of 2107 disagrees with the
+  # slider: a write can be lost without any error. One sent during an HA
+  # restart left the register at 31 C while HA asked for 30, and nothing
+  # retried. 2 minutes covers the 60 s readback poll after a normal write;
+  # if the unit ever refuses a value, the 15 minute pattern keeps retrying at
+  # a slow rate. With hp_setpoint_control off the slider mirrors 2107 (next
+  # automation), so this never writes on its own.
+  - id: hp_write_zone_1_setpoint
+    alias: "HP Write zone 1 setpoint"
+    mode: queued
+    max_exceeded: silent
+    triggers:
+      - trigger: state
         entity_id: input_number.hp_setpoint_target
-    action:
-      - service: modbus.write_register
+        id: changed
+      - trigger: template
+        value_template: &hp_setpoint_mismatch >-
+          {{ has_value('sensor.hp_zone1_heating_setpoint_current')
+             and has_value('input_number.hp_setpoint_target')
+             and (states('sensor.hp_zone1_heating_setpoint_current') | float
+                  - states('input_number.hp_setpoint_target') | float) | abs >= 0.5 }}
+        for:
+          minutes: 2
+      - trigger: time_pattern
+        minutes: "/15"
+      - trigger: state
+        entity_id: input_boolean.hp_setpoint_control
+        to: "on"
+    conditions:
+      # Nothing to write when the unit already has it. This also keeps the
+      # mirroring below from writing back what it just copied.
+      - condition: template
+        value_template: *hp_setpoint_mismatch
+      - condition: or
+        conditions:
+          - condition: trigger
+            id: changed
+          - condition: state
+            entity_id: input_boolean.hp_setpoint_control
+            state: "on"
+    actions:
+      - action: modbus.write_register
         data:
           hub: adlar_hp
           slave: 1
           address: 2107
           value: "{{ (states('input_number.hp_setpoint_target')|float * 10) | int }}"
+      # Re-read straight away instead of waiting for the next 60 s poll, so a
+      # write that did land never looks like a mismatch.
+      - delay:
+          seconds: 2
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.hp_zone1_heating_setpoint_current
 
-  - alias: "HP Write DHW setpoint"
-    trigger:
-      - platform: state
+  # While HA does not own 2107, the slider shows what the unit has (changed
+  # on the display, or written before this package). Without this a new
+  # slider sits at its 18 C minimum, and switching hp_setpoint_control on
+  # would send 18 C to the unit. Copies the exact value, not rounded to the
+  # slider's step, so the write automation above sees no mismatch.
+  - id: hp_mirror_zone_1_setpoint
+    alias: "HP Mirror zone 1 setpoint to the slider"
+    mode: queued
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: sensor.hp_zone1_heating_setpoint_current
+      - trigger: state
+        entity_id: input_boolean.hp_setpoint_control
+        to: "off"
+      - trigger: homeassistant
+        event: start
+    conditions:
+      - condition: state
+        entity_id: input_boolean.hp_setpoint_control
+        state: "off"
+      - condition: template
+        value_template: >-
+          {% set v = states('sensor.hp_zone1_heating_setpoint_current') | float(-999) %}
+          {{ has_value('sensor.hp_zone1_heating_setpoint_current')
+             and state_attr('input_number.hp_setpoint_target', 'min') | float(18) <= v
+             and v <= state_attr('input_number.hp_setpoint_target', 'max') | float(50)
+             and (v - states('input_number.hp_setpoint_target') | float(0)) | abs >= 0.5 }}
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.hp_setpoint_target
+        data:
+          value: "{{ states('sensor.hp_zone1_heating_setpoint_current') | float }}"
+
+  - id: hp_write_dhw_setpoint
+    alias: "HP Write DHW setpoint"
+    triggers:
+      - trigger: state
         entity_id: input_number.hp_dhw_setpoint_target
-    action:
-      - service: modbus.write_register
+    actions:
+      - action: modbus.write_register
         data:
           hub: adlar_hp
           slave: 1
           address: 2105
           value: "{{ (states('input_number.hp_dhw_setpoint_target')|float * 10) | int }}"
 
-  # NOTE: Register 2114 may not be functional in all configurations.
-  # Test carefully — if your unit is configured "without thermostat"
-  # mode, this register may be ignored.
-  - alias: "HP Write room temperature setpoint"
-    trigger:
-      - platform: state
+  # NOTE: the unit ignores 2114 unless SINGLE ZONE OPERATION (register 3) is
+  # 2 or 3, and then it regulates on the room sensor in the display, so mind
+  # where the display hangs. There is no register to send it a room
+  # temperature from HA.
+  - id: hp_write_room_temperature_setpoint
+    alias: "HP Write room temperature setpoint"
+    triggers:
+      - trigger: state
         entity_id: input_number.hp_room_temp_target
-    action:
-      - service: modbus.write_register
+    actions:
+      - action: modbus.write_register
         data:
           hub: adlar_hp
           slave: 1
           address: 2114
           value: "{{ (states('input_number.hp_room_temp_target')|float * 10) | int }}"
 
-  - alias: "HP Write DHW enabled"
-    trigger:
-      - platform: state
+  - id: hp_write_dhw_enabled
+    alias: "HP Write DHW enabled"
+    triggers:
+      - trigger: state
         entity_id: input_boolean.hp_dhw_enabled
-    action:
-      - service: modbus.write_register
+    actions:
+      - action: modbus.write_register
         data:
           hub: adlar_hp
           slave: 1
@@ -1117,12 +1916,13 @@ automation:
 
   # Forced electric heater is bit 3 of register 2103
   # Preserves silent mode (bits 4-5) and disinfection (bit 6) bits
-  - alias: "HP Write forced electric heater"
-    trigger:
-      - platform: state
+  - id: hp_write_forced_electric_heater
+    alias: "HP Write forced electric heater"
+    triggers:
+      - trigger: state
         entity_id: input_boolean.hp_forced_electric_heater
-    action:
-      - service: modbus.write_register
+    actions:
+      - action: modbus.write_register
         data:
           hub: adlar_hp
           slave: 1
@@ -1136,78 +1936,232 @@ automation:
               {{ cleared }}
             {% endif %}
 
-  - alias: "HP Increment start counter"
-    trigger:
-      - platform: state
+  - id: hp_increment_start_counter
+    alias: "HP Increment start counter"
+    triggers:
+      - trigger: state
         entity_id: binary_sensor.hp_compressor_running
         from: "off"
         to: "on"
-    action:
-      - service: counter.increment
+    actions:
+      - action: counter.increment
         target:
           entity_id: counter.hp_starts
 
-  - alias: "HP Increment defrost counter"
-    trigger:
-      - platform: state
+  - id: hp_increment_defrost_counter
+    alias: "HP Increment defrost counter"
+    triggers:
+      - trigger: state
         entity_id: binary_sensor.hp_defrost_active
         from: "off"
         to: "on"
-    action:
-      - service: counter.increment
+    actions:
+      - action: counter.increment
         target:
           entity_id: counter.hp_defrost_cycles
 
-  - alias: "HP Water pressure too high warning"
-    trigger:
-      - platform: numeric_state
+  - id: hp_water_pressure_too_high_warning
+    alias: "HP Water pressure too high warning"
+    triggers:
+      - trigger: numeric_state
         entity_id: sensor.hp_outlet_water_pressure
         above: 3.0
         for: "00:01:00"
-    action:
-      - service: persistent_notification.create
+    actions:
+      # Add a push here (e.g. notify.mobile_app_<phone>) for an urgent alert.
+      - action: persistent_notification.create
         data:
+          notification_id: hp_water_pressure_high
           title: "Heat pump water pressure too high"
           message: >
             Pressure is {{ states('sensor.hp_outlet_water_pressure') }} bar.
             The pressure relief valve typically opens at 3.0 bar.
 
-  - alias: "HP E-error notification"
-    trigger:
-      - platform: state
+  # On the 12 kW unit normal flow is ~20 L/min with the pump at full speed;
+  # an Adlar technician gave ~12 L/min as the minimum. (Adlar's manuals list
+  # nominal flow as 1.2 m3/h = 20 L/min for the 7 kW and 1.55 m3/h = 26 L/min
+  # for the 9 kW; adjust the thresholds if yours runs higher.) Warn at
+  # 15 L/min (0.9 m3/h, the first sensor step below 16.7) so there is time to
+  # clean the dirt filter on the return, but only with the pump at full speed
+  # (PWM >= 95 %). A dirty filter shows as low flow at full pump speed.
+  #
+  # The unit also turns the pump down by itself, to its RUN-PWMout of 70 %,
+  # when it throttles the compressor. Twice, a setpoint drop from 35 to 33 C
+  # with the water already at 33.5 sent the compressor to 27 Hz, the pump to
+  # 70 % and the flow to 15 L/min for ~25 minutes. A plain flow threshold
+  # sent a false filter warning both times.
+  #
+  # Below 12.5 L/min (the 11.7 step and down) it warns at any pump speed.
+  # One template trigger, because flow sits at 0 between runs and a run can
+  # start low (no threshold crossing then). The 10 minutes skip the pump's
+  # start-up ramp and short blips.
+  - id: hp_water_flow_low_warning
+    alias: "HP Water flow low warning"
+    triggers:
+      - trigger: template
+        value_template: >-
+          {% set flow = states('sensor.hp_water_flow') | float(99) %}
+          {{ is_state('binary_sensor.hp_compressor_running', 'on')
+             and (flow < 12.5
+                  or (flow < 15.5 and states('sensor.hp_pump_pwm_output') | float(0) >= 95)) }}
+        for: "00:10:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: hp_water_flow_low
+          title: "Heat pump water flow low"
+          message: >
+            Flow is {{ states('sensor.hp_water_flow') }} L/min with the pump at
+            {{ states('sensor.hp_pump_pwm_output') }} % while the compressor runs
+            (normal ~20, minimum ~12 per Adlar). Clean the dirt filter on the
+            return pipe first.
+
+  - id: hp_e_error_notification
+    alias: "HP E-error notification"
+    triggers:
+      - trigger: state
         entity_id: binary_sensor.hp_e_error_active
         from: "off"
         to: "on"
-    action:
-      - service: persistent_notification.create
+    actions:
+      - action: persistent_notification.create
         data:
+          notification_id: hp_e_error
           title: "Heat pump error (E)"
           message: >
-            Error register E01-E16: {{ states('sensor.hp_error_e01_e16') }},
-            E17-E32: {{ states('sensor.hp_error_e17_e32') }}.
+            Active codes: {{ states('sensor.hp_fault_codes') }}.
             Check the Adlar display for details.
 
-  - alias: "HP P-error notification"
-    trigger:
-      - platform: state
+  - id: hp_p_error_notification
+    alias: "HP P-error notification"
+    triggers:
+      - trigger: state
         entity_id: binary_sensor.hp_p_error_active
         from: "off"
         to: "on"
-    action:
-      - service: persistent_notification.create
+    actions:
+      - action: persistent_notification.create
         data:
+          notification_id: hp_p_error
           title: "Heat pump protection (P)"
           message: >
-            Protection register P01-P16: {{ states('sensor.hp_error_p01_p16') }},
-            P17-P32: {{ states('sensor.hp_error_p17_p32') }}.
+            Active codes: {{ states('sensor.hp_fault_codes') }}.
             Check the Adlar display for details.
+
+  # In Auto (on purpose or not) the unit cools by itself above AUTO COOL MIN
+  # T4 (Installer Level > Auto Mode Set; 25 C outside on the unit seen), on
+  # its cooling curve (there: 16 C water at 25 C outside down to 10 C at
+  # 35 C) or a cooling setpoint as low as 5-8 C. Into underfloor heating,
+  # without Dew Point Control, cooling nobody asked for can condense on the
+  # floor. Fires when the unit reports cooling (103) or Auto has chosen
+  # cooling (102) for 5 minutes, unless Cooling was selected explicitly.
+  # Defrost is excluded in case the unit reports it as cooling.
+  - id: hp_unexpected_cooling_warning
+    alias: "HP Unexpected cooling warning"
+    triggers:
+      - trigger: state
+        entity_id:
+          - binary_sensor.hp_actually_cooling
+          - binary_sensor.hp_auto_chose_cooling
+        to: "on"
+        for: "00:05:00"
+    conditions:
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: sensor.hp_hvac_mode_current
+            state: "1"
+      - condition: state
+        entity_id: binary_sensor.hp_defrost_active
+        state: "off"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: hp_unexpected_cooling
+          title: "Heat pump is cooling on its own"
+          message: >
+            HVAC mode is {{ states('sensor.hp_hvac_mode_text') }} and the unit
+            {{ 'is cooling' if is_state('binary_sensor.hp_actually_cooling', 'on')
+               else 'has chosen cooling' }}. The cooling water setpoint is
+            {{ states('sensor.hp_zone1_cooling_setpoint_current') }} °C, which can
+            condense on underfloor heating. Unless cooling is deliberate (with
+            dew point protection sorted), set the mode to Heating.
+
+  # HA should own the water temperature (hp_setpoint_control on) but the
+  # unit is not taking it. Fires once per transition.
+  - id: hp_setpoint_control_blocked_warning
+    alias: "HP Setpoint control blocked warning"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.hp_setpoint_control_blocked
+        to: "on"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: hp_setpoint_control_blocked
+          title: "Heat pump ignores HA's water setpoint"
+          message: >-
+            {% if is_state('binary_sensor.hp_follows_own_weather_curve', 'on') %}
+            The unit is set to "{{ states('sensor.hp_on_off_control_text') }}", so it
+            follows its own weather curve and ignores the
+            {{ states('input_number.hp_setpoint_target') }} °C HA asks for. On the
+            display, set Installer Level > System Parameter > TEMP.TYPE SET >
+            SINGLE ZONE OPERATION to 0.
+            {% else %}
+            Register 2107 reads {{ states('sensor.hp_zone1_heating_setpoint_current') }} °C
+            but HA asks for {{ states('input_number.hp_setpoint_target') }} °C, and
+            re-writing it has not helped for 10 minutes. Check the Modbus
+            connection and the traces of the HP Write zone 1 setpoint automation.
+            {% endif %}
 
 # =============================================================================
 # HISTORY STATS
 # =============================================================================
 sensor:
+  # Estimated electricity, kWh: the running total of HP Electrical power
+  # (W, hence unit_prefix k). An estimate, see that sensor. Usable in the
+  # Energy dashboard as a device until you have a real meter.
+  # max_sub_interval keeps it counting while the power sits still.
+  - platform: integration
+    name: "HP Electrical energy total"
+    unique_id: hp_electrical_energy_total
+    source: sensor.hp_electrical_power
+    unit_time: h
+    unit_prefix: k
+    round: 3
+    method: left
+    max_sub_interval: "00:05:00"
+
+  # Heat delivered, kWh. HP Heating power is only an instantaneous kW; this is
+  # its running total, so "heat per day" and a daily COP exist at all. The
+  # source is already kW, hence no unit_prefix. Flow x deltaT based, so
+  # indicative rather than metered.
+  # Heating only, deliberately not HP Thermal power: that adds cooling, which
+  # would count summer cooling as "heat delivered" and inflate the daily COP.
+  - platform: integration
+    name: "HP Heat delivered total"
+    unique_id: hp_heat_delivered_total
+    source: sensor.hp_heating_power
+    unit_time: h
+    round: 3
+    method: left
+    max_sub_interval: "00:05:00"
+
+  # Resets at midnight, unlike the rolling "last 24h" versions below. For the
+  # per-day total over a season use sensor.hp_runtime_hours_counter's daily
+  # change in long-term statistics, not this sensor's daily max (see there).
+  - platform: history_stats
+    name: "HP Runtime today"
+    unique_id: hp_runtime_today
+    entity_id: binary_sensor.hp_compressor_running
+    state: "on"
+    type: time
+    start: "{{ today_at() }}"
+    end: "{{ now() }}"
+
   - platform: history_stats
     name: "HP Runtime last 24h"
+    unique_id: hp_runtime_last_24h
     entity_id: binary_sensor.hp_compressor_running
     state: "on"
     type: time
@@ -1217,6 +2171,7 @@ sensor:
 
   - platform: history_stats
     name: "HP Defrost time last 24h"
+    unique_id: hp_defrost_time_last_24h
     entity_id: binary_sensor.hp_defrost_active
     state: "on"
     type: time
@@ -1226,6 +2181,7 @@ sensor:
 
   - platform: history_stats
     name: "HP DHW time last 24h"
+    unique_id: hp_dhw_time_last_24h
     entity_id: binary_sensor.hp_dhw_mode_effective
     state: "on"
     type: time
