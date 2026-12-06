@@ -9,6 +9,62 @@ cards:
     grid_options:
       columns: 48
       rows: auto
+  # Warnings: only shown when something is wrong.
+  - type: conditional
+    conditions:
+      - condition: or
+        conditions:
+          - condition: state
+            entity: binary_sensor.hp_e_error_active
+            state: "on"
+          - condition: state
+            entity: binary_sensor.hp_p_error_active
+            state: "on"
+    card:
+      type: markdown
+      content: |
+        ## 🚨 Heat pump fault: {{ states('sensor.hp_fault_codes') }}
+        Check the Adlar display for details.
+    grid_options:
+      columns: 48
+      rows: auto
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.hp_setpoint_control_blocked
+        state: "on"
+    card:
+      type: markdown
+      content: |
+        ## ⚠️ The heat pump ignores HA's water setpoint
+        {% if is_state('binary_sensor.hp_follows_own_weather_curve', 'on') %}
+        It follows its own weather curve ({{ states('sensor.hp_on_off_control_text') }}).
+        Set Installer Level > System Parameter > TEMP.TYPE SET > SINGLE ZONE OPERATION to 0.
+        {% else %}
+        Register 2107 reads {{ states('sensor.hp_zone1_heating_setpoint_current') }} °C,
+        HA asks {{ states('input_number.hp_setpoint_target') }} °C.
+        {% endif %}
+    grid_options:
+      columns: 48
+      rows: auto
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.hp_actually_cooling
+        state: "on"
+      - condition: state
+        entity: select.heat_pump_hvac_mode
+        state_not: Cooling
+    card:
+      type: markdown
+      content: |
+        ## ❄️ The heat pump is cooling on its own
+        HVAC mode is {{ states('select.heat_pump_hvac_mode') }}; cooling water is
+        {{ states('sensor.hp_outlet_water_temperature_tb') }} °C. Set the mode to
+        Heating unless cooling is deliberate.
+    grid_options:
+      columns: 48
+      rows: auto
   - type: custom:gauge-card-pro
     entity: sensor.hp_thermal_power_signed
     grid_options:
@@ -55,16 +111,14 @@ cards:
           green: 1.2
           yellow: 2.3
           red: 2.8
+      # No colour bands: high power only means more heat was asked for.
+      # Judge efficiency on COP instead.
       - type: gauge
         entity: sensor.hp_electrical_power_kw
-        name: Electrical power
+        name: Electrical power (est.)
         unit: kW
         min: 0
-        max: 4
-        severity:
-          green: 0
-          yellow: 2.5
-          red: 3.5
+        max: 5
     grid_options:
       rows: 5
       columns: 12
@@ -98,6 +152,8 @@ cards:
       - entity: select.heat_pump_hvac_mode
         name: HVAC mode
         icon: mdi:hvac
+      - entity: switch.heat_pump_heating
+        name: Heating (zone on/off)
       - entity: select.heat_pump_zone_control
         name: Zone control
         icon: mdi:home-thermometer
@@ -114,14 +170,19 @@ cards:
     title: Setpoint control
     state_color: true
     entities:
+      - entity: sensor.hp_on_off_control_text
+        name: Unit follows
+        icon: mdi:cog
+      - entity: input_boolean.hp_setpoint_control
+        name: HA controls the water setpoint
       - entity: input_number.hp_setpoint_target
         name: HA target setpoint
         icon: mdi:thermometer-chevron-up
       - entity: sensor.hp_zone1_heating_setpoint_current
-        name: Active setpoint on HP
+        name: Setpoint on HP (2107)
         icon: mdi:thermometer
       - entity: sensor.hp_zone1_climate_curve_heating_set
-        name: Climate curve setpoint (Jan)
+        name: Unit's own curve (67)
         icon: mdi:chart-line
   - type: entities
     title: DHW & Room temp
@@ -135,7 +196,7 @@ cards:
         name: DHW tank temp
       - type: divider
       - entity: input_number.hp_room_temp_target
-        name: Room temp target (test!)
+        name: Room setpoint (only with control mode 2/3)
       - entity: sensor.hp_room_temperature_tidr
         name: Room temp actual
       - entity: sensor.hp_room_temperature_setpoint_current
@@ -156,24 +217,27 @@ cards:
         name: Oil return
       - entity: binary_sensor.hp_disinfection_active
         name: Disinfection
-      - entity: binary_sensor.hp_cooling_cycle_4_way_valve
-        name: Cooling cycle
+      - entity: binary_sensor.hp_4_way_valve_energized
+        name: 4-way valve
       - entity: binary_sensor.hp_ambient_temp_too_low_compressor_blocked
         name: Too cold
   - type: glance
-    title: Effective modes
-    columns: 3
+    title: Modes
+    columns: 4
     entities:
+      - entity: sensor.hp_actual_operation
+        name: Doing now
+      - entity: sensor.hp_auto_mode_choice
+        name: Auto chose
       - entity: binary_sensor.hp_heating_mode_effective
         name: Heating
       - entity: binary_sensor.hp_cooling_mode_effective
         name: Cooling
-      - entity: binary_sensor.hp_dhw_mode_effective
-        name: DHW
-  - type: glance
+  - type: entities
     title: Errors
-    columns: 2
     entities:
+      - entity: sensor.hp_fault_codes
+        name: Active codes
       - entity: binary_sensor.hp_e_error_active
         name: E-error active
       - entity: binary_sensor.hp_p_error_active
@@ -208,8 +272,8 @@ cards:
         name: PWM out
       - entity: sensor.hp_pump_pwm_feedback
         name: PWM fb
-      - entity: sensor.hp_inlet_water_pressure
-        name: Inlet press
+      - entity: sensor.hp_outlet_water_pressure
+        name: Pressure
   - type: glance
     title: Compressor & electrical
     columns: 4
@@ -290,23 +354,16 @@ cards:
     entities:
       - entity: sensor.hp_compressor_actual_frequency
         name: Compressor Hz
-  - type: custom:apexcharts-card
-    header:
-      show: true
-      title: COP (24h)
-    graph_span: 24h
-    yaxis:
-      - min: 0
-        max: 10
-        decimals: 1
-    series:
+  - type: statistics-graph
+    title: COP (24h, 5-minute mean)
+    entities:
       - entity: sensor.hp_cop
         name: COP
-        stroke_width: 2
-        type: line
-        group_by:
-          func: avg
-          duration: 5min
+    stat_types:
+      - mean
+    period: 5minute
+    days_to_show: 1
+    chart_type: line
   - type: entities
     title: Statistics
     entities:
@@ -318,8 +375,16 @@ cards:
         name: Starts last hour
       - entity: sensor.hp_defrost_per_day
         name: Defrosts today
+      - entity: sensor.hp_runtime_today
+        name: Runtime today
       - entity: sensor.hp_runtime_last_24h
         name: Runtime last 24h
+      - entity: sensor.hp_heat_delivered_daily
+        name: Heat today
+      - entity: sensor.hp_electricity_daily
+        name: Electricity today (est.)
+      - entity: sensor.hp_cop_today
+        name: COP today
       - entity: sensor.hp_defrost_time_last_24h
         name: Defrost time last 24h
       - entity: sensor.hp_dhw_time_last_24h
